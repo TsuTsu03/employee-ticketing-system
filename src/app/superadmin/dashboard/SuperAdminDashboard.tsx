@@ -4,8 +4,9 @@ import { Building2, Download, Inbox, Loader2, Plus, Wrench } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 
+import { LoadError } from '@/components/app/load-error';
 import { StatCard } from '@/components/app/stat-card';
-import { PriorityBadge, StatusBadge } from '@/components/app/ticket-badges';
+import { PriorityBadge } from '@/components/app/ticket-badges';
 import { Topbar } from '@/components/app/topbar';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -27,7 +28,8 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { fmtRelative } from '@/lib/format';
+import { api, messageOf } from '@/lib/api-client';
+import { fmtRelative, slugify } from '@/lib/format';
 import { createBrowserSupabase } from '@/lib/supabase-browser';
 import {
   STATUS_LABEL,
@@ -38,7 +40,7 @@ import {
   type TicketStatus,
 } from '@/lib/tickets';
 
-type Org = { id: string; name: string; slug: string; is_active?: boolean };
+type Org = { id: string; name: string; slug: string };
 type Service = { id: string; org_id: string; name: string; description: string | null };
 type TicketRow = {
   id: string;
@@ -50,13 +52,6 @@ type TicketRow = {
   created_at: string;
 };
 
-const slugify = (s: string) =>
-  s
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/(^-|-$)/g, '');
-
 export default function SuperAdminDashboard({ email }: { email: string | null }) {
   const supabase = useMemo(() => createBrowserSupabase(), []);
 
@@ -64,6 +59,9 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
   const [services, setServices] = useState<Service[]>([]);
   const [tickets, setTickets] = useState<TicketRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0); // raised by "Try again" to load once more
+  const [weekAgo, setWeekAgo] = useState(0);
   const [newOrg, setNewOrg] = useState({ name: '', slug: '' });
   const [svc, setSvc] = useState({ org_id: '', name: '', description: '' });
   const [pending, setPending] = useState(false);
@@ -76,102 +74,88 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
   useEffect(() => {
     (async () => {
       try {
-        const [{ data: o }, { data: s }, { data: t }] = await Promise.all([
-          supabase.from('organizations').select('*').order('name'),
-          supabase.from('services').select('*').order('name'),
+        const [o, s, t] = await Promise.all([
+          supabase.from('organizations').select('id, name, slug').order('name'),
+          supabase.from('services').select('id, org_id, name, description').order('name'),
           supabase
             .from('tickets')
             .select('id, org_id, title, description, status, priority, created_at')
             .order('created_at', { ascending: false }),
         ]);
-        setOrgs((o as Org[]) ?? []);
-        setServices((s as Service[]) ?? []);
+        const error = o.error ?? s.error ?? t.error;
+        if (error) throw error;
+        setOrgs(o.data as Org[]);
+        setServices(s.data as Service[]);
         setTickets(
-          ((t as TicketRow[]) ?? []).map((row) => ({
+          (t.data as TicketRow[]).map((row) => ({
             ...row,
             status: normalizeStatus(row.status),
             priority: normalizePriority(row.priority),
           }))
         );
-      } catch (e) {
-        toast.error(e instanceof Error ? e.message : 'Failed to load data');
+        setWeekAgo(Date.now() - 7 * 864e5);
+      } catch {
+        setFailed(true);
       } finally {
         setLoading(false);
       }
     })();
-  }, [supabase]);
+  }, [supabase, attempt]);
 
-  async function createOrg() {
-    if (!newOrg.name.trim()) return toast.error('Organization name is required');
+  function retry() {
+    setFailed(false);
+    setLoading(true);
+    setAttempt((n) => n + 1);
+  }
+
+  async function createOrg(e: React.FormEvent) {
+    e.preventDefault();
     setPending(true);
     try {
-      const res = await fetch('/api/organizations', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: newOrg.name.trim(),
-          slug: (newOrg.slug || slugify(newOrg.name)).trim(),
-        }),
+      const org = await api<Org>('/api/organizations', 'POST', {
+        name: newOrg.name.trim(),
+        slug: slugify(newOrg.slug || newOrg.name),
       });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.error || !json.data) throw new Error(json.error ?? `HTTP ${res.status}`);
-      setOrgs((x) => [json.data as Org, ...x]);
+      setOrgs((x) => [org, ...x]);
       setNewOrg({ name: '', slug: '' });
       toast.success('Organization created');
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Could not create organization');
+      toast.error(messageOf(e));
     } finally {
       setPending(false);
     }
   }
 
-  async function createService() {
+  async function createService(e: React.FormEvent) {
+    e.preventDefault();
     if (!svc.org_id) return toast.error('Select an organization');
-    if (!svc.name.trim()) return toast.error('Service name is required');
     setPending(true);
     try {
-      const res = await fetch('/api/services', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          org_id: svc.org_id,
-          name: svc.name.trim(),
-          description: svc.description.trim() || null,
-        }),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.error || !json.data) throw new Error(json.error ?? `HTTP ${res.status}`);
-      setServices((x) => [json.data as Service, ...x]);
+      const service = await api<Service>('/api/services', 'POST', svc);
+      setServices((x) => [service, ...x]);
       setSvc({ org_id: '', name: '', description: '' });
       toast.success('Service added');
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Could not add service');
+      toast.error(messageOf(e));
     } finally {
       setPending(false);
     }
   }
 
-  async function setStatus(id: string, status: TicketStatus) {
-    const prev = tickets;
-    setTickets((ts) => ts.map((t) => (t.id === id ? { ...t, status } : t)));
+  async function setStatus({ id, status: before }: TicketRow, status: TicketStatus) {
+    const show = (value: TicketStatus) =>
+      setTickets((ts) => ts.map((t) => (t.id === id ? { ...t, status: value } : t)));
+    show(status);
     try {
-      const res = await fetch(`/api/tickets/${id}/status`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.error) throw new Error(json.error ?? `HTTP ${res.status}`);
+      await api(`/api/tickets/${id}/status`, 'PATCH', { status });
     } catch (e) {
-      setTickets(prev);
-      toast.error(e instanceof Error ? e.message : 'Could not update status');
+      show(before);
+      toast.error(messageOf(e));
     }
   }
 
   const openTickets = tickets.filter((t) => t.status === 'OPEN').length;
-  const newThisWeek = tickets.filter(
-    (t) => Date.now() - new Date(t.created_at).getTime() < 7 * 864e5
-  ).length;
+  const newThisWeek = tickets.filter((t) => new Date(t.created_at).getTime() > weekAgo).length;
 
   return (
     <div className="bg-muted/30 min-h-screen">
@@ -184,6 +168,8 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
             Manage organizations, services, and tickets across ShiftDesk.
           </p>
         </div>
+
+        {failed && <LoadError onRetry={retry} />}
 
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard label="Organizations" value={orgs.length} icon={Building2} />
@@ -245,9 +231,12 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
                           <TableCell>
                             <Select
                               value={t.status}
-                              onValueChange={(v) => setStatus(t.id, v as TicketStatus)}
+                              onValueChange={(v) => setStatus(t, v as TicketStatus)}
                             >
-                              <SelectTrigger className="h-8 w-full">
+                              <SelectTrigger
+                                className="h-8 w-full"
+                                aria-label={`Status of ${t.title || 'ticket'}`}
+                              >
                                 <SelectValue />
                               </SelectTrigger>
                               <SelectContent>
@@ -267,13 +256,16 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
                     </TableBody>
                   </Table>
                 </div>
-                {!loading && tickets.length === 0 && (
+                {!loading && !failed && tickets.length === 0 && (
                   <div className="text-muted-foreground p-10 text-center text-sm">
                     No tickets yet.
                   </div>
                 )}
                 {loading && (
-                  <div className="text-muted-foreground flex items-center justify-center gap-2 p-10 text-sm">
+                  <div
+                    role="status"
+                    className="text-muted-foreground flex items-center justify-center gap-2 p-10 text-sm"
+                  >
                     <Loader2 className="size-4 animate-spin" /> Loading…
                   </div>
                 )}
@@ -288,29 +280,38 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
                 <CardTitle>New organization</CardTitle>
                 <CardDescription>Create a tenant workspace.</CardDescription>
               </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="space-y-1.5">
-                  <Label htmlFor="org-name">Name</Label>
-                  <Input
-                    id="org-name"
-                    placeholder="Acme Corp"
-                    value={newOrg.name}
-                    onChange={(e) => setNewOrg({ ...newOrg, name: e.target.value })}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="org-slug">Slug</Label>
-                  <Input
-                    id="org-slug"
-                    placeholder="acme"
-                    value={newOrg.slug}
-                    onChange={(e) => setNewOrg({ ...newOrg, slug: e.target.value })}
-                  />
-                </div>
-                <Button onClick={createOrg} disabled={pending} className="w-full gap-2">
-                  {pending ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
-                  Create
-                </Button>
+              <CardContent>
+                <form onSubmit={createOrg} className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="org-name">Name</Label>
+                    <Input
+                      id="org-name"
+                      required
+                      maxLength={120}
+                      placeholder="Acme Corp"
+                      value={newOrg.name}
+                      onChange={(e) => setNewOrg({ ...newOrg, name: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="org-slug">Slug</Label>
+                    <Input
+                      id="org-slug"
+                      maxLength={60}
+                      placeholder="acme"
+                      value={newOrg.slug}
+                      onChange={(e) => setNewOrg({ ...newOrg, slug: e.target.value })}
+                    />
+                  </div>
+                  <Button type="submit" disabled={pending} className="w-full gap-2">
+                    {pending ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Plus className="size-4" />
+                    )}
+                    Create
+                  </Button>
+                </form>
               </CardContent>
             </Card>
 
@@ -338,7 +339,7 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
                     </TableBody>
                   </Table>
                 </div>
-                {orgs.length === 0 && (
+                {!loading && !failed && orgs.length === 0 && (
                   <div className="text-muted-foreground p-10 text-center text-sm">
                     No organizations yet.
                   </div>
@@ -354,44 +355,53 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
                 <CardTitle>New service</CardTitle>
                 <CardDescription>A category employees raise tickets against.</CardDescription>
               </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="space-y-1.5">
-                  <Label>Organization</Label>
-                  <Select value={svc.org_id} onValueChange={(v) => setSvc({ ...svc, org_id: v })}>
-                    <SelectTrigger className="w-full">
-                      <SelectValue placeholder="Select organization" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {orgs.map((o) => (
-                        <SelectItem key={o.id} value={o.id}>
-                          {o.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="svc-name">Name</Label>
-                  <Input
-                    id="svc-name"
-                    placeholder="On-site support"
-                    value={svc.name}
-                    onChange={(e) => setSvc({ ...svc, name: e.target.value })}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="svc-desc">Description</Label>
-                  <Input
-                    id="svc-desc"
-                    placeholder="Short description"
-                    value={svc.description}
-                    onChange={(e) => setSvc({ ...svc, description: e.target.value })}
-                  />
-                </div>
-                <Button onClick={createService} disabled={pending} className="w-full gap-2">
-                  {pending ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}
-                  Add service
-                </Button>
+              <CardContent>
+                <form onSubmit={createService} className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="svc-org">Organization</Label>
+                    <Select value={svc.org_id} onValueChange={(v) => setSvc({ ...svc, org_id: v })}>
+                      <SelectTrigger id="svc-org" className="w-full">
+                        <SelectValue placeholder="Select organization" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {orgs.map((o) => (
+                          <SelectItem key={o.id} value={o.id}>
+                            {o.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="svc-name">Name</Label>
+                    <Input
+                      id="svc-name"
+                      required
+                      maxLength={120}
+                      placeholder="On-site support"
+                      value={svc.name}
+                      onChange={(e) => setSvc({ ...svc, name: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="svc-desc">Description</Label>
+                    <Input
+                      id="svc-desc"
+                      maxLength={500}
+                      placeholder="Short description"
+                      value={svc.description}
+                      onChange={(e) => setSvc({ ...svc, description: e.target.value })}
+                    />
+                  </div>
+                  <Button type="submit" disabled={pending} className="w-full gap-2">
+                    {pending ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <Plus className="size-4" />
+                    )}
+                    Add service
+                  </Button>
+                </form>
               </CardContent>
             </Card>
 
@@ -421,7 +431,7 @@ export default function SuperAdminDashboard({ email }: { email: string | null })
                     </TableBody>
                   </Table>
                 </div>
-                {services.length === 0 && (
+                {!loading && !failed && services.length === 0 && (
                   <div className="text-muted-foreground p-10 text-center text-sm">
                     No services yet.
                   </div>

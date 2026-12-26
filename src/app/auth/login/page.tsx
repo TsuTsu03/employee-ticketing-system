@@ -1,5 +1,6 @@
 'use client';
 
+import { isAuthRetryableFetchError } from '@supabase/supabase-js';
 import { Eye, EyeOff, Loader2, Lock, Mail } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -28,16 +29,16 @@ export default function LoginPage() {
     setPending(true);
     try {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
-      if (error) {
-        setMsg(error.message);
-        return;
-      }
-      router.push('/portal');
-    } catch (err) {
-      setMsg(err instanceof Error ? err.message : 'Something went wrong. Please try again.');
-    } finally {
-      setPending(false);
+      if (!error) return router.push('/portal'); // stays pending until the page changes
+      setMsg(
+        isAuthRetryableFetchError(error)
+          ? 'Could not reach the server. Check your connection and try again.'
+          : error.message
+      );
+    } catch {
+      setMsg('Something went wrong. Please try again.');
     }
+    setPending(false);
   }
 
   return (

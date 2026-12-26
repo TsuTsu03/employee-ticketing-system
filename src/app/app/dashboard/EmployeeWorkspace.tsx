@@ -1,22 +1,13 @@
 'use client';
 
-import {
-  Clock,
-  LogIn,
-  LogOut,
-  MapPin,
-  Send,
-  Ticket as TicketIcon,
-} from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Clock, LogIn, LogOut, MapPin, Send, Ticket as TicketIcon } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 
+import { LoadError } from '@/components/app/load-error';
 import { PriorityBadge, StatusBadge } from '@/components/app/ticket-badges';
 import { Topbar } from '@/components/app/topbar';
-import {
-  TicketDetailSheet,
-  type AdminTicket,
-} from '@/components/app/ticket-detail-sheet';
+import { TicketDetailSheet, type AdminTicket } from '@/components/app/ticket-detail-sheet';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -28,14 +19,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetTrigger,
-} from '@/components/ui/sheet';
-import { fmtRelative, fmtTime } from '@/lib/format';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
+import { ApiError, api, messageOf } from '@/lib/api-client';
+import { parseCommand, type ChatAction } from '@/lib/chat-command';
+import { fmtDateTime, fmtRelative, fmtTime } from '@/lib/format';
+import type { Geo } from '@/lib/shifts';
 import { createBrowserSupabase } from '@/lib/supabase-browser';
 import {
   PRIORITY_LABEL,
@@ -45,9 +33,9 @@ import {
   type TicketPriority,
 } from '@/lib/tickets';
 
-type Service = { id: string; name: string };
-type Geo = { lat: number; lng: number };
-type ChatAction = 'start' | 'end' | 'ticket' | 'tickets';
+type Org = { id: string; name: string };
+type Service = { id: string; name: string; org_id: string };
+type Shift = { id: string; start_at: string; start_address?: string | null };
 type ChatMsg = {
   id: string;
   role: 'user' | 'assistant';
@@ -55,34 +43,26 @@ type ChatMsg = {
   buttons?: { label: string; action: ChatAction }[];
 };
 
-const uuid = () =>
-  crypto?.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+const EMPTY_DRAFT = { title: '', serviceId: '', priority: 'MEDIUM' as TicketPriority, notes: '' };
 
-const addrCache = new Map<string, string>();
-async function reverseGeocode(lat: number, lng: number): Promise<string | null> {
-  const key = `${lat.toFixed(5)},${lng.toFixed(5)}`;
-  if (addrCache.has(key)) return addrCache.get(key)!;
-  try {
-    const url = new URL('/api/geocode', window.location.origin);
-    url.searchParams.set('lat', String(lat));
-    url.searchParams.set('lng', String(lng));
-    const res = await fetch(url.toString(), { cache: 'no-store' });
-    if (!res.ok) return null;
-    const json = await res.json();
-    const label: string | undefined = json?.data?.label;
-    if (label) addrCache.set(key, label);
-    return label ?? null;
-  } catch {
-    return null;
-  }
-}
+const GEO_ERRORS: Record<number, string> = {
+  1: 'Location access is blocked. Allow it for this site in your browser, then try again.',
+  2: 'Your location could not be found. Move somewhere with a clearer signal and try again.',
+  3: 'Finding your location took too long. Try again.',
+};
 
 function getGeo(): Promise<Geo> {
   return new Promise((resolve, reject) => {
-    if (!navigator.geolocation) return reject(new Error('Geolocation is not supported'));
+    if (!navigator.geolocation) {
+      return reject(
+        new Error('This browser cannot share a location, so it cannot be used to clock in.')
+      );
+    }
     navigator.geolocation.getCurrentPosition(
-      (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude }),
-      (err) => reject(new Error(err.message))
+      ({ coords }) =>
+        resolve({ lat: coords.latitude, lng: coords.longitude, accuracy: coords.accuracy }),
+      (err) => reject(new Error(GEO_ERRORS[err.code] ?? GEO_ERRORS[2])),
+      { enableHighAccuracy: true, timeout: 20_000 }
     );
   });
 }
@@ -102,25 +82,31 @@ function Bubble({ role, children }: { role: 'user' | 'assistant'; children: Reac
   );
 }
 
-export default function EmployeeWorkspace({ email }: { email: string | null }) {
+export default function EmployeeWorkspace({
+  userId,
+  email,
+}: {
+  userId: string;
+  email: string | null;
+}) {
   const supabase = useMemo(() => createBrowserSupabase(), []);
   const endRef = useRef<HTMLDivElement | null>(null);
 
-  const [userId, setUserId] = useState<string | null>(null);
-  const [orgId, setOrgId] = useState<string | null>(null);
-  const [services, setServices] = useState<Service[]>([]);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [orgs, setOrgs] = useState<Org[]>([]);
+  const [orgId, setOrgId] = useState('');
+  const [allServices, setAllServices] = useState<Service[]>([]);
   const [tickets, setTickets] = useState<AdminTicket[]>([]);
+  const services = allServices.filter((s) => s.org_id === orgId);
 
-  const [shiftId, setShiftId] = useState<string | null>(null);
-  const [startedAt, setStartedAt] = useState<string | null>(null);
-  const [startedAddr, setStartedAddr] = useState<string | null>(null);
+  const [shift, setShift] = useState<Shift | null>(null);
   const [busyShift, setBusyShift] = useState(false);
 
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
 
   const [composerOpen, setComposerOpen] = useState(false);
-  const [draft, setDraft] = useState({ title: '', serviceId: '', priority: 'MEDIUM' as TicketPriority, notes: '' });
+  const [draft, setDraft] = useState(EMPTY_DRAFT);
   const [sending, setSending] = useState(false);
 
   const [ticketsOpen, setTicketsOpen] = useState(false);
@@ -131,177 +117,168 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, composerOpen]);
 
-  /* bootstrap */
-  useEffect(() => {
-    (async () => {
-      const { data: auth } = await supabase.auth.getUser();
-      const uid = auth.user?.id ?? null;
-      setUserId(uid);
-      if (!uid) return;
-
-      const { data: mem } = await supabase
-        .from('memberships')
-        .select('org_id')
-        .eq('user_id', uid)
-        .limit(1)
-        .maybeSingle();
-      const org = mem?.org_id ?? null;
-      setOrgId(org);
-
-      if (org) {
-        const { data: svc } = await supabase
-          .from('services')
-          .select('id, name')
-          .eq('org_id', org)
-          .order('name');
-        setServices((svc as Service[]) ?? []);
-      }
-
-      await refreshTickets(uid);
-
-      const { data: open } = await supabase
-        .from('shifts')
-        .select('id, start_at, start_geo, start_address')
-        .eq('user_id', uid)
-        .is('end_at', null)
-        .order('start_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      if (open) {
-        setShiftId(open.id);
-        setStartedAt(open.start_at ?? null);
-        setStartedAddr(open.start_address ?? null);
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  async function refreshTickets(uid: string | null = userId) {
-    if (!uid) return;
-    const { data } = await supabase
+  const refreshTickets = useCallback(async () => {
+    const { data, error } = await supabase
       .from('tickets')
-      .select('id, title, description, status, priority, service_id, employee_id, assignee_id, created_at')
-      .eq('employee_id', uid)
+      .select(
+        'id, title, description, status, priority, service_id, employee_id, assignee_id, created_at'
+      )
+      .or(`employee_id.eq.${userId},assignee_id.eq.${userId}`)
       .order('created_at', { ascending: false });
+    if (error) throw error;
     setTickets(
-      ((data as AdminTicket[]) ?? []).map((t) => ({
+      (data as AdminTicket[]).map((t) => ({
         ...t,
         status: normalizeStatus(t.status),
         priority: normalizePriority(t.priority),
       }))
     );
+  }, [supabase, userId]);
+
+  const refreshShift = useCallback(async () => {
+    const { data, error } = await supabase
+      .from('shifts')
+      .select('id, start_at')
+      .eq('user_id', userId)
+      .is('end_at', null)
+      .order('start_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw error;
+    setShift(data);
+  }, [supabase, userId]);
+
+  const load = useCallback(async () => {
+    try {
+      const member = await supabase.from('memberships').select('org_id').eq('user_id', userId);
+      if (member.error) throw member.error;
+      const ids = member.data.map((m) => m.org_id as string);
+
+      const [org, svc] = await Promise.all([
+        supabase.from('organizations').select('id, name').in('id', ids).order('name'),
+        supabase.from('services').select('id, name, org_id').in('org_id', ids).order('name'),
+        refreshTickets(),
+        refreshShift(),
+      ]);
+      if (org.error) throw org.error;
+      if (svc.error) throw svc.error;
+
+      // The name is only a label, so an organization that cannot be read still counts.
+      const list = ids.map((id) => ({
+        id,
+        name:
+          (org.data as Org[]).find((o) => o.id === id)?.name ?? `Organization ${id.slice(0, 8)}`,
+      }));
+      setOrgs(list);
+      setOrgId((current) => current || list[0]?.id || '');
+      setAllServices(svc.data);
+      setStatus('ready');
+    } catch {
+      setStatus('error');
+    }
+  }, [supabase, userId, refreshTickets, refreshShift]);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- state is set after the requests
+    load();
+  }, [load]);
+
+  function showTickets() {
+    refreshTickets().catch(() => toast.error('Your tickets could not be refreshed.'));
+    setTicketsOpen(true);
   }
 
   function assistant(content: string, buttons?: ChatMsg['buttons']) {
-    setMessages((m) => [...m, { id: uuid(), role: 'assistant', content, buttons }]);
+    setMessages((m) => [...m, { id: crypto.randomUUID(), role: 'assistant', content, buttons }]);
   }
   function user(content: string) {
-    setMessages((m) => [...m, { id: uuid(), role: 'user', content }]);
+    setMessages((m) => [...m, { id: crypto.randomUUID(), role: 'user', content }]);
   }
 
   async function startShift() {
-    if (shiftId) {
-      assistant(`You're already clocked in since ${fmtTime(startedAt)}.`);
+    if (busyShift) return;
+    if (shift) {
+      assistant(`You're already clocked in since ${fmtDateTime(shift.start_at)}.`);
       return;
     }
     setBusyShift(true);
     try {
       const geo = await getGeo();
-      const res = await fetch('/api/shifts/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(geo),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.error || !json.data) throw new Error(json.error ?? `HTTP ${res.status}`);
-
-      const id = json.data.id as string;
-      setShiftId(id);
-      const now = new Date().toISOString();
-      setStartedAt(now);
-      const addr = await reverseGeocode(geo.lat, geo.lng);
-      if (addr) {
-        setStartedAddr(addr);
-        await supabase.from('shifts').update({ start_address: addr }).eq('id', id);
-      }
-      assistant(`🟢 Clocked in at ${fmtTime(now)}${addr ? ` · ${addr}` : ''}. Have a great shift!`);
+      const started = await api<Shift>('/api/shifts/start', 'POST', { ...geo, org_id: orgId });
+      setShift(started);
+      const place = started.start_address ? ` · ${started.start_address}` : '';
+      assistant(`🟢 Clocked in at ${fmtTime(started.start_at)}${place}. Have a great shift!`);
       toast.success('Clocked in');
     } catch (e) {
-      assistant(`❌ ${e instanceof Error ? e.message : 'Could not clock in'}`);
+      assistant(`❌ ${messageOf(e)}`);
+      // Already clocked in, probably from another tab or phone: show the real state.
+      if (e instanceof ApiError && e.status === 409) await refreshShift().catch(() => {});
     } finally {
       setBusyShift(false);
     }
   }
 
   async function endShift() {
-    if (!shiftId) {
+    if (busyShift) return;
+    if (!shift) {
       assistant("You're not clocked in.");
       return;
     }
     setBusyShift(true);
     try {
-      const geo = await getGeo();
-      const res = await fetch('/api/shifts/end', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ shift_id: shiftId, ...geo }),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.error) throw new Error(json.error ?? `HTTP ${res.status}`);
-      setShiftId(null);
-      setStartedAt(null);
-      setStartedAddr(null);
-      assistant(`🔴 Clocked out at ${fmtTime(new Date().toISOString())}. Nice work!`);
+      const ended = await api<{ end_at: string }>('/api/shifts/end', 'POST', await getGeo());
+      setShift(null);
+      assistant(`🔴 Clocked out at ${fmtTime(ended.end_at)}. Nice work!`);
       toast.success('Clocked out');
     } catch (e) {
-      assistant(`❌ ${e instanceof Error ? e.message : 'Could not clock out'}`);
+      assistant(`❌ ${messageOf(e)}`);
+      if (e instanceof ApiError && e.status === 409) await refreshShift().catch(() => {});
     } finally {
       setBusyShift(false);
     }
   }
 
-  function beginTicket(prefill?: string) {
-    if (!shiftId) {
+  function beginTicket(prefill = '') {
+    if (!shift) {
       assistant('You need to be clocked in to raise a ticket.', [
         { label: 'Clock in', action: 'start' },
       ]);
       return;
     }
+    if (services.length === 0) {
+      assistant('Your organization has no services set up yet. Ask your administrator to add one.');
+      return;
+    }
     setDraft({
-      title: prefill ?? '',
-      serviceId: services[0]?.id ?? '',
-      priority: 'MEDIUM',
-      notes: prefill ?? '',
+      ...EMPTY_DRAFT,
+      title: prefill.slice(0, 120),
+      serviceId: services[0].id,
+      notes: prefill,
     });
     setComposerOpen(true);
   }
 
-  async function sendTicket() {
+  async function sendTicket(e: React.FormEvent) {
+    e.preventDefault();
     if (!draft.serviceId || !draft.notes.trim()) {
       toast.error('Pick a service and describe the issue');
       return;
     }
     setSending(true);
     try {
-      const res = await fetch('/api/tickets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          service_id: draft.serviceId,
-          title: draft.title.trim() || draft.notes.trim().slice(0, 80),
-          description: draft.notes.trim(),
-          priority: draft.priority,
-        }),
+      await api('/api/tickets', 'POST', {
+        service_id: draft.serviceId,
+        title: draft.title.trim() || undefined,
+        description: draft.notes.trim(),
+        priority: draft.priority,
       });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.error || !json.data) throw new Error(json.error ?? `HTTP ${res.status}`);
       setComposerOpen(false);
-      setDraft({ title: '', serviceId: '', priority: 'MEDIUM', notes: '' });
-      await refreshTickets();
+      setDraft(EMPTY_DRAFT);
       assistant('✅ Ticket submitted. Your admin will take it from here.');
       toast.success('Ticket submitted');
+      refreshTickets().catch(() => {}); // it is saved, and the list reloads when opened
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Could not submit ticket');
+      toast.error(messageOf(e));
     } finally {
       setSending(false);
     }
@@ -312,38 +289,25 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
     if (a === 'start') return startShift();
     if (a === 'end') return endShift();
     if (a === 'ticket') return beginTicket();
-    if (a === 'tickets') {
-      refreshTickets();
-      return setTicketsOpen(true);
-    }
+    return showTickets();
   }
 
-  function detectAction(raw: string): ChatAction | null {
-    const t = raw.toLowerCase();
-    if (/\b(clock in|start|sign in|pasok|inizia)\b/.test(t)) return 'start';
-    if (/\b(clock out|end|finish|done|sign out|uwi|tapos)\b/.test(t)) return 'end';
-    if (/\b(my tickets|view tickets|tickets)\b/.test(t)) return 'tickets';
-    if (/\b(new ticket|raise|report|issue|ticket)\b/.test(t)) return 'ticket';
-    return null;
-  }
-
-  function submitInput() {
+  function submitInput(e: React.FormEvent) {
+    e.preventDefault();
     const raw = input.trim();
     if (!raw) return;
     setInput('');
     user(raw);
-    const a = detectAction(raw);
-    if (a === 'ticket') return beginTicket(raw.replace(/^(new ticket|raise|report|ticket)\s*/i, ''));
+    const a = parseCommand(raw);
+    if (a === 'ticket')
+      return beginTicket(raw.replace(/^(new ticket|raise|report|ticket)\s*/i, ''));
     if (a) return runAction(a);
-    assistant(
-      'I can help you clock in/out or raise a ticket. Try the buttons below.',
-      [
-        { label: 'Clock in', action: 'start' },
-        { label: 'Clock out', action: 'end' },
-        { label: 'New ticket', action: 'ticket' },
-        { label: 'My tickets', action: 'tickets' },
-      ]
-    );
+    assistant('I can help you clock in/out or raise a ticket. Try the buttons below.', [
+      { label: 'Clock in', action: 'start' },
+      { label: 'Clock out', action: 'end' },
+      { label: 'New ticket', action: 'ticket' },
+      { label: 'My tickets', action: 'tickets' },
+    ]);
   }
 
   const quickActions: { label: string; action: ChatAction; icon: typeof LogIn }[] = [
@@ -353,32 +317,53 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
     { label: 'My tickets', action: 'tickets', icon: Clock },
   ];
 
-  const lastButtons = [...messages].reverse().find((m) => m.buttons?.length)?.buttons;
+  const ready = status === 'ready' && orgs.length > 0;
+  // What the last reply offered, or else what makes sense right now.
+  const nextButtons =
+    messages.at(-1)?.buttons ?? quickActions.filter((q) => q.action !== (shift ? 'start' : 'end'));
 
   return (
     <div className="bg-muted/30 flex h-[100svh] flex-col">
       <Topbar title="ShiftDesk" badge="Employee" email={email}>
-        {shiftId && (
-          <span className="hidden items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-600 sm:inline-flex dark:text-emerald-300">
+        {orgs.length > 1 && (
+          <Select value={orgId} onValueChange={setOrgId} disabled={composerOpen}>
+            <SelectTrigger className="h-9 w-32 sm:w-40" aria-label="Organization">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {orgs.map((o) => (
+                <SelectItem key={o.id} value={o.id}>
+                  {o.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+        {shift && (
+          <span className="hidden items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-700 sm:inline-flex dark:text-emerald-300">
             <span className="size-1.5 animate-pulse rounded-full bg-emerald-500" />
-            On shift · {fmtTime(startedAt)}
+            On shift · {fmtTime(shift.start_at)}
           </span>
         )}
         <Sheet open={ticketsOpen} onOpenChange={setTicketsOpen}>
           <SheetTrigger asChild>
-            <Button variant="outline" size="sm" onClick={() => refreshTickets()}>
+            <Button variant="outline" size="sm" onClick={showTickets}>
               My tickets
             </Button>
           </SheetTrigger>
-          <SheetContent side="right" className="w-full gap-0 p-0 sm:max-w-md">
+          <SheetContent
+            side="right"
+            aria-describedby={undefined}
+            className="w-full gap-0 p-0 sm:max-w-md"
+          >
             <SheetHeader className="border-b p-5">
               <SheetTitle>My tickets</SheetTitle>
             </SheetHeader>
-            <ScrollArea className="flex-1">
+            <ScrollArea className="min-h-0 flex-1">
               <div className="space-y-2 p-4">
-                {tickets.length === 0 && (
+                {status === 'ready' && tickets.length === 0 && (
                   <p className="text-muted-foreground py-8 text-center text-sm">
-                    You haven&apos;t raised any tickets yet.
+                    No tickets raised by you or assigned to you yet.
                   </p>
                 )}
                 {tickets.map((t) => (
@@ -410,9 +395,21 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
       </Topbar>
 
       {/* Chat */}
-      <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col overflow-hidden px-4">
-        <ScrollArea className="flex-1">
-          <div className="space-y-4 py-6">
+      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col overflow-hidden px-4">
+        <h1 className="sr-only">Your workspace</h1>
+        {status === 'error' && <LoadError onRetry={load} />}
+        {status === 'ready' && orgs.length === 0 && (
+          <p role="status" className="bg-card my-4 rounded-xl border px-4 py-3 text-sm">
+            Your account is not linked to an organization yet. Ask your administrator to add you.
+          </p>
+        )}
+        <ScrollArea className="min-h-0 flex-1">
+          <div className="space-y-4 py-6 pr-3" role="log" aria-label="Conversation">
+            {status === 'loading' && (
+              <p role="status" className="text-muted-foreground text-center text-sm">
+                Loading your workspace…
+              </p>
+            )}
             {messages.length === 0 && (
               <div className="space-y-5 py-6 text-center">
                 <div className="bg-primary/10 text-primary mx-auto grid size-14 place-items-center rounded-2xl">
@@ -421,7 +418,7 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
                 <div>
                   <h2 className="text-xl font-semibold">Hi! I&apos;m your work assistant.</h2>
                   <p className="text-muted-foreground mt-1 text-sm">
-                    Clock in or out, and raise tickets — all from here.
+                    Clock in or out and raise tickets, all from here.
                   </p>
                 </div>
                 <div className="flex flex-wrap justify-center gap-2">
@@ -431,7 +428,7 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
                       variant="secondary"
                       size="sm"
                       className="gap-1.5 rounded-full"
-                      disabled={busyShift}
+                      disabled={busyShift || !ready}
                       onClick={() => runAction(q.action, q.label)}
                     >
                       <q.icon className="size-4" />
@@ -448,14 +445,14 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
               </Bubble>
             ))}
 
-            {lastButtons && !composerOpen && (
+            {messages.length > 0 && !composerOpen && (
               <div className="flex flex-wrap gap-2">
-                {lastButtons.map((b, i) => (
+                {nextButtons.map((b) => (
                   <Button
-                    key={i}
+                    key={b.action}
                     size="sm"
                     className="rounded-full"
-                    disabled={busyShift}
+                    disabled={busyShift || !ready}
                     onClick={() => runAction(b.action, b.label)}
                   >
                     {b.label}
@@ -465,24 +462,34 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
             )}
 
             {composerOpen && (
-              <div className="bg-card space-y-3 rounded-2xl border p-4">
+              <form
+                onSubmit={sendTicket}
+                aria-label="New ticket"
+                className="bg-card space-y-3 rounded-2xl border p-4"
+              >
                 <div className="text-sm font-medium">New ticket</div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
-                    <Label className="text-xs">Title</Label>
+                    <Label htmlFor="ticket-title" className="text-xs">
+                      Title
+                    </Label>
                     <Input
+                      id="ticket-title"
+                      maxLength={120}
                       value={draft.title}
                       onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))}
                       placeholder="Short summary"
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label className="text-xs">Service</Label>
+                    <Label htmlFor="ticket-service" className="text-xs">
+                      Service
+                    </Label>
                     <Select
                       value={draft.serviceId}
                       onValueChange={(v) => setDraft((d) => ({ ...d, serviceId: v }))}
                     >
-                      <SelectTrigger className="w-full">
+                      <SelectTrigger id="ticket-service" className="w-full">
                         <SelectValue placeholder="Select service" />
                       </SelectTrigger>
                       <SelectContent>
@@ -495,14 +502,16 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
                     </Select>
                   </div>
                   <div className="space-y-1.5">
-                    <Label className="text-xs">Priority</Label>
+                    <Label htmlFor="ticket-priority" className="text-xs">
+                      Priority
+                    </Label>
                     <Select
                       value={draft.priority}
                       onValueChange={(v) =>
                         setDraft((d) => ({ ...d, priority: v as TicketPriority }))
                       }
                     >
-                      <SelectTrigger className="w-full">
+                      <SelectTrigger id="ticket-priority" className="w-full">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -515,8 +524,13 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
                     </Select>
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label className="text-xs">Description</Label>
+                    <Label htmlFor="ticket-notes" className="text-xs">
+                      Description
+                    </Label>
                     <Input
+                      id="ticket-notes"
+                      required
+                      maxLength={4000}
                       value={draft.notes}
                       onChange={(e) => setDraft((d) => ({ ...d, notes: e.target.value }))}
                       placeholder="Describe the problem…"
@@ -524,14 +538,19 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
                   </div>
                 </div>
                 <div className="flex gap-2">
-                  <Button onClick={sendTicket} disabled={sending}>
+                  <Button type="submit" disabled={sending}>
                     {sending ? 'Submitting…' : 'Submit ticket'}
                   </Button>
-                  <Button variant="ghost" onClick={() => setComposerOpen(false)} disabled={sending}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setComposerOpen(false)}
+                    disabled={sending}
+                  >
                     Cancel
                   </Button>
                 </div>
-              </div>
+              </form>
             )}
 
             <div ref={endRef} />
@@ -539,28 +558,38 @@ export default function EmployeeWorkspace({ email }: { email: string | null }) {
         </ScrollArea>
 
         {/* Input */}
-        <div className="bg-background/80 sticky bottom-0 flex items-center gap-2 border-t py-3 backdrop-blur">
+        <form
+          onSubmit={submitInput}
+          className="bg-background/80 sticky bottom-0 flex items-center gap-2 border-t py-3 backdrop-blur"
+        >
           <Input
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && submitInput()}
+            aria-label="Message"
+            disabled={!ready}
             placeholder="Try: clock in · new ticket · my tickets"
             className="h-11 rounded-xl"
           />
-          <Button size="icon" className="size-11 shrink-0 rounded-xl" onClick={submitInput}>
+          <Button
+            type="submit"
+            size="icon"
+            className="size-11 shrink-0 rounded-xl"
+            aria-label="Send"
+            disabled={!ready}
+          >
             <Send className="size-4" />
           </Button>
-        </div>
-      </div>
+        </form>
+      </main>
 
       <TicketDetailSheet
         ticket={activeTicket}
         open={detailOpen}
         onOpenChange={setDetailOpen}
-        members={userId ? [{ user_id: userId, full_name: null, email }] : []}
+        members={[{ user_id: userId, full_name: null, email }]}
         serviceName={
           activeTicket?.service_id
-            ? services.find((s) => s.id === activeTicket.service_id)?.name
+            ? allServices.find((s) => s.id === activeTicket.service_id)?.name
             : undefined
         }
         canManage={false}

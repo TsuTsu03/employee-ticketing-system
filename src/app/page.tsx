@@ -12,13 +12,11 @@ import {
 import { ThemeToggle } from '@/components/theme-toggle';
 import { Button } from '@/components/ui/button';
 
-export const dynamic = 'force-dynamic';
-
 const features = [
   {
     icon: Clock,
     title: 'GPS shift clock',
-    desc: 'Employees clock in and out in one tap. Each punch records time and verified location.',
+    desc: 'Employees clock in and out in one tap. Each punch records the time and location.',
   },
   {
     icon: Ticket,
@@ -73,11 +71,10 @@ export default function Landing() {
             Shift tracking + helpdesk in one
           </div>
           <h1 className="text-4xl font-bold tracking-tight text-balance sm:text-6xl">
-            Run your frontline team on{' '}
-            <span className="text-brand-gradient">ShiftDesk</span>
+            Run your frontline team on <span className="text-brand-gradient">ShiftDesk</span>
           </h1>
           <p className="text-muted-foreground mx-auto mt-6 max-w-xl text-lg text-pretty">
-            Clock shifts with GPS, raise support tickets, and resolve them — a single workspace for
+            Clock shifts with GPS, raise support tickets, and resolve them. A single workspace for
             employees, admins, and the people who run the show.
           </p>
           <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
@@ -102,7 +99,7 @@ export default function Landing() {
               <div className="bg-primary/10 text-primary grid size-10 place-items-center rounded-xl">
                 <f.icon className="size-5" />
               </div>
-              <h3 className="mt-4 font-semibold">{f.title}</h3>
+              <h2 className="mt-4 font-semibold">{f.title}</h2>
               <p className="text-muted-foreground mt-1.5 text-sm">{f.desc}</p>
             </div>
           ))}

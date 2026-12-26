@@ -14,6 +14,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { z } from 'zod';
 
+import { LoadError } from '@/components/app/load-error';
 import { StatCard } from '@/components/app/stat-card';
 import { PriorityBadge, StatusBadge } from '@/components/app/ticket-badges';
 import { Topbar } from '@/components/app/topbar';
@@ -42,7 +43,9 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { fmtDateTime, fmtDuration, fmtRelative } from '@/lib/format';
+import { ROLES } from '@/lib/access';
+import { api, messageOf } from '@/lib/api-client';
+import { dayRange, fmtDateTime, fmtDuration, fmtRelative, localDay } from '@/lib/format';
 import { createBrowserSupabase } from '@/lib/supabase-browser';
 import {
   STATUS_LABEL,
@@ -58,7 +61,7 @@ type Org = z.infer<typeof OrgSchema>;
 const MemberSchema = z.object({
   user_id: z.string().uuid(),
   org_id: z.string().uuid(),
-  role: z.enum(['SUPER_ADMIN', 'ADMIN', 'EMPLOYEE']),
+  role: z.enum(ROLES),
   email: z.string().email().nullable(),
   full_name: z.string().nullable(),
 });
@@ -84,8 +87,13 @@ export default function AdminDashboard({ email }: { email: string | null }) {
   const [shifts, setShifts] = useState<Shift[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const [from, setFrom] = useState(new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10));
-  const [to, setTo] = useState(new Date().toISOString().slice(0, 10));
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0); // raised by "Try again" to run the effects below
+  const [openShifts, setOpenShifts] = useState(0);
+
+  const [from, setFrom] = useState(() => localDay(new Date(Date.now() - 7 * 864e5)));
+  const [to, setTo] = useState(() => localDay(new Date()));
+  const range = useMemo(() => dayRange(from, to), [from, to]);
 
   // ticket filters
   const [query, setQuery] = useState('');
@@ -96,6 +104,7 @@ export default function AdminDashboard({ email }: { email: string | null }) {
   // invite form
   const [form, setForm] = useState({ email: '', full_name: '', role: 'EMPLOYEE' as Role });
   const [inviting, setInviting] = useState(false);
+  const [savingRole, setSavingRole] = useState<string | null>(null);
 
   const serviceName = useMemo(
     () => Object.fromEntries(services.map((s) => [s.id, s.name] as const)),
@@ -117,97 +126,102 @@ export default function AdminDashboard({ email }: { email: string | null }) {
     (async () => {
       try {
         const { data, error } = await sb.rpc('my_org_rows');
-        if (error) throw new Error(error.message);
+        if (error) throw error;
         const list = z.array(OrgSchema).parse(data ?? []);
         setOrgs(list);
         setOrgId((p) => p || list[0]?.id || '');
-      } catch (e) {
-        toast.error(e instanceof Error ? e.message : 'Failed to load organizations');
+        if (list.length === 0) setLoading(false);
+      } catch {
+        setFailed(true);
+        setLoading(false);
       }
     })();
-  }, [sb]);
+  }, [sb, attempt]);
 
   /* load org-scoped data */
   useEffect(() => {
     if (!orgId) return;
     const ac = new AbortController();
-    setLoading(true);
     (async () => {
       try {
-        const memRes = await sb.rpc('get_members', { p_org_id: orgId }).abortSignal(ac.signal);
-        if (memRes.error) throw new Error(memRes.error.message);
+        const [memRes, svcRes, tkRes, openRes] = await Promise.all([
+          sb.rpc('get_members', { p_org_id: orgId }).abortSignal(ac.signal),
+          sb
+            .from('services')
+            .select('id, name')
+            .eq('org_id', orgId)
+            .order('name')
+            .abortSignal(ac.signal),
+          sb
+            .from('tickets')
+            .select(
+              'id, title, description, status, priority, service_id, employee_id, assignee_id, created_at'
+            )
+            .eq('org_id', orgId)
+            .order('created_at', { ascending: false })
+            .abortSignal(ac.signal),
+          sb
+            .from('shifts')
+            .select('id', { count: 'exact', head: true })
+            .eq('org_id', orgId)
+            .is('end_at', null)
+            .abortSignal(ac.signal),
+        ]);
+        const error = memRes.error ?? svcRes.error ?? tkRes.error ?? openRes.error;
+        if (error) throw error;
+        if (ac.signal.aborted) return;
         setMembers(z.array(MemberSchema).parse(memRes.data ?? []));
-
-        const svcRes = await sb
-          .from('services')
-          .select('id, name')
-          .eq('org_id', orgId)
-          .order('name')
-          .abortSignal(ac.signal);
-        if (svcRes.error) throw new Error(svcRes.error.message);
-        setServices((svcRes.data as Service[]) ?? []);
-
-        const tkRes = await sb
-          .from('tickets')
-          .select(
-            'id, title, description, status, priority, service_id, employee_id, assignee_id, created_at'
-          )
-          .eq('org_id', orgId)
-          .order('created_at', { ascending: false })
-          .abortSignal(ac.signal);
-        if (tkRes.error) throw new Error(tkRes.error.message);
+        setServices(svcRes.data as Service[]);
         setTickets(
-          (tkRes.data ?? []).map((t) => ({
-            ...(t as AdminTicket),
-            status: normalizeStatus((t as { status: unknown }).status),
-            priority: normalizePriority((t as { priority: unknown }).priority),
+          (tkRes.data as AdminTicket[]).map((t) => ({
+            ...t,
+            status: normalizeStatus(t.status),
+            priority: normalizePriority(t.priority),
           }))
         );
-      } catch (e) {
-        if (!ac.signal.aborted) {
-          toast.error(e instanceof Error ? e.message : 'Failed to load data');
-        }
+        setOpenShifts(openRes.count ?? 0);
+      } catch {
+        if (!ac.signal.aborted) setFailed(true);
       } finally {
         if (!ac.signal.aborted) setLoading(false);
       }
     })();
     return () => ac.abort();
-  }, [sb, orgId]);
+  }, [sb, orgId, attempt]);
 
   /* load shifts for range */
   useEffect(() => {
-    if (!orgId) return;
+    if (!orgId || !range) return;
     const ac = new AbortController();
     (async () => {
-      const fromIso = new Date(from).toISOString();
-      const toIso = new Date(new Date(to).setHours(23, 59, 59, 999)).toISOString();
       const { data, error } = await sb
         .from('shifts')
         .select('id, user_id, start_at, end_at')
         .eq('org_id', orgId)
-        .gte('start_at', fromIso)
-        .lte('start_at', toIso)
+        .gte('start_at', range.from)
+        .lte('start_at', range.to)
         .order('start_at', { ascending: false })
         .abortSignal(ac.signal);
-      if (!error) setShifts((data as Shift[]) ?? []);
+      if (ac.signal.aborted) return;
+      if (error) setFailed(true);
+      else setShifts(data as Shift[]);
     })();
     return () => ac.abort();
-  }, [sb, orgId, from, to]);
+  }, [sb, orgId, range, attempt]);
+
+  function retry() {
+    setFailed(false);
+    setLoading(true);
+    setAttempt((n) => n + 1);
+  }
 
   /* KPIs */
   const kpis = useMemo(() => {
     const open = tickets.filter((t) => t.status === 'OPEN').length;
     const inProgress = tickets.filter((t) => t.status === 'IN_PROGRESS').length;
-    const urgentOpen = tickets.filter(
-      (t) => t.status === 'OPEN' && t.priority === 'URGENT'
-    ).length;
-    const startOfDay = new Date().setHours(0, 0, 0, 0);
-    const resolvedToday = tickets.filter(
-      (t) => t.status === 'RESOLVED' && new Date(t.created_at).getTime() >= startOfDay
-    ).length;
-    const onShift = shifts.filter((s) => s.start_at && !s.end_at).length;
-    return { open, inProgress, urgentOpen, resolvedToday, onShift };
-  }, [tickets, shifts]);
+    const urgentOpen = tickets.filter((t) => t.status === 'OPEN' && t.priority === 'URGENT').length;
+    return { open, inProgress, urgentOpen };
+  }, [tickets]);
 
   const filteredTickets = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -233,43 +247,34 @@ export default function AdminDashboard({ email }: { email: string | null }) {
   }
 
   async function updateRole(user_id: string, role: Role) {
-    const res = await fetch('/api/admin/membership', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ user_id, org_id: orgId, role }),
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.error) {
-      toast.error(json.error ?? 'Could not update role');
-      return;
+    setSavingRole(user_id);
+    try {
+      await api('/api/admin/membership', 'PATCH', { user_id, org_id: orgId, role });
+      setMembers((ms) => ms.map((m) => (m.user_id === user_id ? { ...m, role } : m)));
+      toast.success('Role updated');
+    } catch (e) {
+      toast.error(messageOf(e));
+    } finally {
+      setSavingRole(null);
     }
-    setMembers((ms) => ms.map((m) => (m.user_id === user_id ? { ...m, role } : m)));
-    toast.success('Role updated');
   }
 
-  async function inviteUser() {
-    if (!form.email.trim()) return toast.error('Email is required');
+  async function inviteUser(e: React.FormEvent) {
+    e.preventDefault();
     setInviting(true);
     try {
-      const res = await fetch('/api/admin/users', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          org_id: orgId,
-          email: form.email.trim(),
-          full_name: form.full_name || null,
-          role: form.role,
-          invite: true,
-        }),
+      await api('/api/admin/users', 'POST', {
+        org_id: orgId,
+        email: form.email.trim(),
+        full_name: form.full_name.trim() || null,
+        role: form.role,
       });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok || json.error) throw new Error(json.error ?? `HTTP ${res.status}`);
-      const memRes = await sb.rpc('get_members', { p_org_id: orgId });
-      if (!memRes.error) setMembers(z.array(MemberSchema).parse(memRes.data ?? []));
       setForm({ email: '', full_name: '', role: 'EMPLOYEE' });
       toast.success('Invitation sent');
+      const { data, error } = await sb.rpc('get_members', { p_org_id: orgId });
+      if (!error) setMembers(z.array(MemberSchema).parse(data ?? []));
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Could not invite user');
+      toast.error(messageOf(e));
     } finally {
       setInviting(false);
     }
@@ -279,8 +284,14 @@ export default function AdminDashboard({ email }: { email: string | null }) {
     <div className="bg-muted/30 min-h-screen">
       <Topbar title="ShiftDesk" badge="Admin" email={email}>
         {orgs.length > 1 && (
-          <Select value={orgId} onValueChange={setOrgId}>
-            <SelectTrigger className="h-9 w-40">
+          <Select
+            value={orgId}
+            onValueChange={(v) => {
+              setLoading(true);
+              setOrgId(v);
+            }}
+          >
+            <SelectTrigger className="h-9 w-32 sm:w-40" aria-label="Organization">
               <SelectValue placeholder="Organization" />
             </SelectTrigger>
             <SelectContent>
@@ -298,18 +309,20 @@ export default function AdminDashboard({ email }: { email: string | null }) {
         <div className="mb-6">
           <h1 className="text-2xl font-semibold tracking-tight">Dashboard</h1>
           <p className="text-muted-foreground text-sm">
-            {orgs.find((o) => o.id === orgId)?.name ?? 'Your organization'} · overview & support
+            {orgs.find((o) => o.id === orgId)?.name ?? 'Your organization'} · overview and support
           </p>
         </div>
 
+        {failed && <LoadError onRetry={retry} />}
+        {!loading && !failed && orgs.length === 0 && (
+          <p role="status" className="bg-card mb-4 rounded-xl border px-4 py-3 text-sm">
+            You do not administer an organization yet.
+          </p>
+        )}
+
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard label="Open tickets" value={kpis.open} icon={Inbox} accent="sky" />
-          <StatCard
-            label="In progress"
-            value={kpis.inProgress}
-            icon={Clock3}
-            accent="amber"
-          />
+          <StatCard label="In progress" value={kpis.inProgress} icon={Clock3} accent="amber" />
           <StatCard
             label="Urgent & open"
             value={kpis.urgentOpen}
@@ -317,12 +330,7 @@ export default function AdminDashboard({ email }: { email: string | null }) {
             accent="red"
             hint="Needs attention"
           />
-          <StatCard
-            label="On shift now"
-            value={kpis.onShift}
-            icon={CheckCircle2}
-            accent="emerald"
-          />
+          <StatCard label="On shift now" value={openShifts} icon={CheckCircle2} accent="emerald" />
         </div>
 
         <Tabs defaultValue="tickets" className="mt-6">
@@ -348,6 +356,7 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
                         placeholder="Search tickets…"
+                        aria-label="Search tickets"
                         className="h-9 w-full pl-8 sm:w-56"
                       />
                     </div>
@@ -355,7 +364,7 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                       value={statusFilter}
                       onValueChange={(v) => setStatusFilter(v as TicketStatus | 'ALL')}
                     >
-                      <SelectTrigger className="h-9 w-full sm:w-40">
+                      <SelectTrigger className="h-9 w-full sm:w-40" aria-label="Filter by status">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -392,14 +401,24 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                           onClick={() => openTicket(t)}
                         >
                           <TableCell className="max-w-[260px]">
-                            <div className="truncate font-medium">{t.title || 'Ticket'}</div>
+                            {/* The row click is a shortcut. This button is what a keyboard reaches. */}
+                            <button
+                              type="button"
+                              className="block max-w-full truncate rounded-sm font-medium hover:underline"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openTicket(t);
+                              }}
+                            >
+                              {t.title || 'Ticket'}
+                            </button>
                             <div className="text-muted-foreground truncate text-xs">
                               {t.description}
                             </div>
                           </TableCell>
                           <TableCell className="text-sm">{nameFor(t.employee_id)}</TableCell>
                           <TableCell className="text-sm">
-                            {t.service_id ? serviceName[t.service_id] ?? '—' : '—'}
+                            {t.service_id ? (serviceName[t.service_id] ?? '—') : '—'}
                           </TableCell>
                           <TableCell>
                             <PriorityBadge priority={t.priority} />
@@ -418,13 +437,16 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                     </TableBody>
                   </Table>
                 </div>
-                {!loading && filteredTickets.length === 0 && (
+                {!loading && !failed && filteredTickets.length === 0 && (
                   <div className="text-muted-foreground p-10 text-center text-sm">
-                    No tickets match your filters.
+                    {tickets.length === 0 ? 'No tickets yet.' : 'No tickets match your filters.'}
                   </div>
                 )}
                 {loading && (
-                  <div className="text-muted-foreground flex items-center justify-center gap-2 p-10 text-sm">
+                  <div
+                    role="status"
+                    className="text-muted-foreground flex items-center justify-center gap-2 p-10 text-sm"
+                  >
                     <Loader2 className="size-4 animate-spin" /> Loading…
                   </div>
                 )}
@@ -439,44 +461,53 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                 <CardTitle>Invite a member</CardTitle>
                 <CardDescription>They&apos;ll get an email to set a password.</CardDescription>
               </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="space-y-1.5">
-                  <Label htmlFor="inv-email">Email</Label>
-                  <Input
-                    id="inv-email"
-                    placeholder="name@company.com"
-                    value={form.email}
-                    onChange={(e) => setForm((f) => ({ ...f, email: e.target.value }))}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="inv-name">Full name (optional)</Label>
-                  <Input
-                    id="inv-name"
-                    placeholder="Jane Doe"
-                    value={form.full_name}
-                    onChange={(e) => setForm((f) => ({ ...f, full_name: e.target.value }))}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label>Role</Label>
-                  <Select
-                    value={form.role}
-                    onValueChange={(v) => setForm((f) => ({ ...f, role: v as Role }))}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="EMPLOYEE">Employee</SelectItem>
-                      <SelectItem value="ADMIN">Admin</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <Button onClick={inviteUser} disabled={inviting || !orgId} className="w-full gap-2">
-                  {inviting ? <Loader2 className="size-4 animate-spin" /> : <UserPlus className="size-4" />}
-                  {inviting ? 'Inviting…' : 'Send invite'}
-                </Button>
+              <CardContent>
+                <form onSubmit={inviteUser} className="space-y-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="inv-email">Email</Label>
+                    <Input
+                      id="inv-email"
+                      type="email"
+                      required
+                      placeholder="name@company.com"
+                      value={form.email}
+                      onChange={(e) => setForm((f) => ({ ...f, email: e.target.value }))}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="inv-name">Full name (optional)</Label>
+                    <Input
+                      id="inv-name"
+                      maxLength={120}
+                      placeholder="Jane Doe"
+                      value={form.full_name}
+                      onChange={(e) => setForm((f) => ({ ...f, full_name: e.target.value }))}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="inv-role">Role</Label>
+                    <Select
+                      value={form.role}
+                      onValueChange={(v) => setForm((f) => ({ ...f, role: v as Role }))}
+                    >
+                      <SelectTrigger id="inv-role" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="EMPLOYEE">Employee</SelectItem>
+                        <SelectItem value="ADMIN">Admin</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <Button type="submit" disabled={inviting || !orgId} className="w-full gap-2">
+                    {inviting ? (
+                      <Loader2 className="size-4 animate-spin" />
+                    ) : (
+                      <UserPlus className="size-4" />
+                    )}
+                    {inviting ? 'Inviting…' : 'Send invite'}
+                  </Button>
+                </form>
               </CardContent>
             </Card>
 
@@ -505,26 +536,33 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                             {m.email ?? '—'}
                           </TableCell>
                           <TableCell>
-                            <Select
-                              value={m.role}
-                              onValueChange={(v) => updateRole(m.user_id, v as Role)}
-                              disabled={m.role === 'SUPER_ADMIN'}
-                            >
-                              <SelectTrigger className="h-8 w-full">
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                <SelectItem value="EMPLOYEE">Employee</SelectItem>
-                                <SelectItem value="ADMIN">Admin</SelectItem>
-                              </SelectContent>
-                            </Select>
+                            {m.role === 'SUPER_ADMIN' ? (
+                              <span className="text-sm">Super admin</span>
+                            ) : (
+                              <Select
+                                value={m.role}
+                                onValueChange={(v) => updateRole(m.user_id, v as Role)}
+                                disabled={savingRole === m.user_id}
+                              >
+                                <SelectTrigger
+                                  className="h-8 w-full"
+                                  aria-label={`Role of ${m.full_name ?? m.email ?? 'member'}`}
+                                >
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  <SelectItem value="EMPLOYEE">Employee</SelectItem>
+                                  <SelectItem value="ADMIN">Admin</SelectItem>
+                                </SelectContent>
+                              </Select>
+                            )}
                           </TableCell>
                         </TableRow>
                       ))}
                     </TableBody>
                   </Table>
                 </div>
-                {members.length === 0 && (
+                {!loading && !failed && members.length === 0 && (
                   <div className="text-muted-foreground p-10 text-center text-sm">
                     No members yet.
                   </div>
@@ -545,6 +583,7 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                   <div className="flex flex-wrap items-center gap-2">
                     <Input
                       type="date"
+                      aria-label="From"
                       value={from}
                       onChange={(e) => setFrom(e.target.value)}
                       className="h-9 w-[150px]"
@@ -552,12 +591,15 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                     <span className="text-muted-foreground text-sm">—</span>
                     <Input
                       type="date"
+                      aria-label="To"
                       value={to}
                       onChange={(e) => setTo(e.target.value)}
                       className="h-9 w-[150px]"
                     />
                     <Button variant="outline" size="sm" asChild className="gap-2">
-                      <a href="/api/export/shifts">
+                      <a
+                        href={`/api/export/shifts?${new URLSearchParams({ ...(orgId && { org_id: orgId }), ...range })}`}
+                      >
                         <Download className="size-4" /> CSV
                       </a>
                     </Button>
@@ -591,7 +633,7 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                             {s.end_at ? (
                               <span className="text-muted-foreground text-xs">Ended</span>
                             ) : (
-                              <span className="inline-flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400">
+                              <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400">
                                 <span className="size-1.5 rounded-full bg-emerald-500" /> Active
                               </span>
                             )}
@@ -601,9 +643,9 @@ export default function AdminDashboard({ email }: { email: string | null }) {
                     </TableBody>
                   </Table>
                 </div>
-                {shifts.length === 0 && (
+                {!loading && !failed && shifts.length === 0 && (
                   <div className="text-muted-foreground p-10 text-center text-sm">
-                    No shifts in this range.
+                    {range ? 'No shifts in this range.' : 'Choose a start and an end date.'}
                   </div>
                 )}
               </CardContent>

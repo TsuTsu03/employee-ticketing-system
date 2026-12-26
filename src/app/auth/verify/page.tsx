@@ -1,11 +1,9 @@
 'use client';
 
-export const dynamic = 'force-dynamic';
-
 import { CheckCircle2, Loader2, Lock, XCircle } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -47,9 +45,13 @@ function VerifyClient() {
   const [password, setPassword] = useState('');
   const [pending, setPending] = useState(false);
 
+  const verified = useRef(false);
+
   useEffect(() => {
+    // The link works once, so a second run of this effect would report a good link as expired.
+    if (verified.current) return;
+    verified.current = true;
     (async () => {
-      setMsg(null);
       try {
         const rawType = (search.get('type') ?? '').toLowerCase();
         if (!OTP_TYPES.includes(rawType as OtpType)) {
@@ -80,24 +82,16 @@ function VerifyClient() {
     })();
   }, [supabase, search]);
 
-  async function setNewPassword() {
-    try {
-      if (!password || password.length < 8) {
-        setMsg('Password must be at least 8 characters.');
-        return;
-      }
-      setPending(true);
-      const { error } = await supabase.auth.updateUser({ password });
-      if (error) throw error;
-      setMsg('Password set. Redirecting to sign in…');
-      setStep('done');
-      setTimeout(() => router.replace('/auth/login'), 1200);
-    } catch (e) {
-      setMsg(e instanceof Error ? e.message : 'Failed to set password.');
-      setStep('error');
-    } finally {
-      setPending(false);
-    }
+  async function setNewPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setMsg(null);
+    setPending(true);
+    const { error } = await supabase.auth.updateUser({ password });
+    setPending(false);
+    // The link is already used up, so a refused password must leave the form open.
+    if (error) return setMsg(error.message);
+    setStep('done');
+    setTimeout(() => router.replace('/portal'), 1200);
   }
 
   return (
@@ -123,7 +117,7 @@ function VerifyClient() {
           )}
 
           {step === 'set-password' && (
-            <div className="mt-6 space-y-4">
+            <form onSubmit={setNewPassword} className="mt-6 space-y-4">
               <p className="text-muted-foreground text-sm">Choose a password to finish setup.</p>
               <div className="space-y-1.5">
                 <Label htmlFor="new-password">New password</Label>
@@ -136,15 +130,17 @@ function VerifyClient() {
                     placeholder="At least 8 characters"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && setNewPassword()}
+                    autoComplete="new-password"
+                    minLength={8}
+                    required
                   />
                 </div>
               </div>
-              <Button onClick={setNewPassword} disabled={pending} className="h-11 w-full gap-2">
+              <Button type="submit" disabled={pending} className="h-11 w-full gap-2">
                 {pending && <Loader2 className="size-4 animate-spin" />}
                 {pending ? 'Saving…' : 'Save password'}
               </Button>
-            </div>
+            </form>
           )}
 
           {step === 'done' && (

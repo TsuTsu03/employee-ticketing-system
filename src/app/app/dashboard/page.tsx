@@ -10,5 +10,5 @@ export const revalidate = 0;
 export default async function Page() {
   const { user } = await getCurrentUserRole();
   if (!user) redirect('/auth/login');
-  return <EmployeeWorkspace email={user.email ?? null} />;
+  return <EmployeeWorkspace userId={user.id} email={user.email} />;
 }

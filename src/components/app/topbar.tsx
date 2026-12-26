@@ -28,10 +28,11 @@ export function Topbar({
   async function signOut() {
     setSigningOut(true);
     try {
-      await supabase.auth.signOut();
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
       router.replace('/auth/login');
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : 'Sign out failed');
+    } catch {
+      toast.error('Could not sign you out. Check your connection and try again.');
       setSigningOut(false);
     }
   }
@@ -40,7 +41,7 @@ export function Topbar({
     <header className="bg-background/80 sticky top-0 z-30 border-b backdrop-blur">
       <div className="flex h-14 items-center gap-3 px-4 sm:px-6">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className="bg-primary text-primary-foreground grid size-7 place-items-center rounded-lg text-sm font-bold">
+          <div className="bg-primary text-primary-foreground grid size-7 shrink-0 place-items-center rounded-lg text-sm font-bold">
             S
           </div>
           <span className="truncate font-semibold tracking-tight">{title}</span>
@@ -55,11 +56,21 @@ export function Topbar({
           {children}
           <ThemeToggle />
           {email && (
-            <div className="bg-secondary text-secondary-foreground hidden size-8 place-items-center rounded-full text-xs font-semibold sm:grid" title={email}>
+            <div
+              className="bg-secondary text-secondary-foreground hidden size-8 place-items-center rounded-full text-xs font-semibold sm:grid"
+              title={email}
+            >
               {initials(email)}
             </div>
           )}
-          <Button variant="outline" size="sm" onClick={signOut} disabled={signingOut} className="gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={signOut}
+            disabled={signingOut}
+            aria-label="Sign out"
+            className="gap-2"
+          >
             <LogOut className="size-4" />
             <span className="hidden sm:inline">{signingOut ? 'Signing out…' : 'Sign out'}</span>
           </Button>
