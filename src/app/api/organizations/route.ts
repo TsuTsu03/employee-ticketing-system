@@ -1,35 +1,33 @@
 import { z } from 'zod';
-import { createServerClient } from '@supabase/ssr';
-import { cookies } from 'next/headers';
-import { jsonErr, jsonOk } from '@/lib/http';
-async function sOrg() {
-  const jar = await cookies();
-  return createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { get: (n: string) => jar.get(n)?.value } }
-  );
-}
-const OrgBody = z.object({
-  name: z.string().min(1),
-  slug: z.string().min(1),
-  is_active: z.boolean().optional(),
+
+import { isSuperAdmin } from '@/lib/access';
+import { getCaller, jsonErr, jsonOk, readBody, serverErr } from '@/lib/api-auth';
+
+const Body = z.object({
+  name: z.string().trim().min(1).max(120),
+  slug: z
+    .string()
+    .max(60)
+    .regex(/^[a-z0-9]+(-[a-z0-9]+)*$/),
 });
-export async function GET() {
-  const supabase = await sOrg();
-  const { data, error } = await supabase.from('organizations').select('*').order('name');
-  if (error) return jsonErr(error.message, 400);
-  return jsonOk(data ?? []);
-}
+
 export async function POST(req: Request) {
-  const body = OrgBody.safeParse(await req.json().catch(() => ({})));
-  if (!body.success) return jsonErr('Invalid payload', 422);
-  const supabase = await sOrg();
-  const { data, error } = await supabase
+  const caller = await getCaller();
+  if (caller instanceof Response) return caller;
+  if (!isSuperAdmin(caller.memberships)) {
+    return jsonErr('Only a super admin can create an organization.', 403);
+  }
+
+  const body = await readBody(req, Body);
+  if (!body) {
+    return jsonErr('Enter a name, and a slug made of lowercase letters, numbers and dashes.', 422);
+  }
+
+  const { data, error } = await caller.supabase
     .from('organizations')
-    .insert(body.data)
-    .select('*')
+    .insert(body)
+    .select('id, name, slug')
     .single();
-  if (error) return jsonErr(error.message, 400);
-  return jsonOk(data);
+  if (error?.code === '23505') return jsonErr('That slug is already taken.', 409);
+  return error ? serverErr('ORG_INSERT', error) : jsonOk(data);
 }

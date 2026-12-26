@@ -1,6 +1,7 @@
 import 'server-only';
 import { redirect } from 'next/navigation';
-import { getCurrentUserRole, type Role } from '@/lib/get-role';
+import type { Role } from '@/lib/access';
+import { getCurrentUserRole } from '@/lib/get-role';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;

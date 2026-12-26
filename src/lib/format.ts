@@ -61,5 +61,19 @@ export function fmtDuration(startIso?: string | null, endIso?: string | null): s
   return `${h}h ${m}m`;
 }
 
-export const fmtNumber = (n: number) =>
-  new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(n);
+export const slugify = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+
+/** The calendar day where the person is, as a date input wants it. (toISOString would give the UTC day.) */
+export const localDay = (d: Date) => d.toLocaleDateString('sv-SE'); // Swedish dates are YYYY-MM-DD
+
+/** Start of the first day to the end of the last one, in local time. Null while an input is empty. */
+export function dayRange(from: string, to: string): { from: string; to: string } | null {
+  const start = new Date(`${from}T00:00:00`);
+  const end = new Date(`${to}T23:59:59.999`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+  return { from: start.toISOString(), to: end.toISOString() };
+}

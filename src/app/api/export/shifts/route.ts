@@ -1,93 +1,48 @@
-// src/app/api/shifts/route.ts
-import { cookies } from 'next/headers';
-import { createServerClient } from '@supabase/ssr';
-import type { PostgrestResponse, PostgrestSingleResponse } from '@supabase/supabase-js';
+import { z } from 'zod';
 
-type MembershipRow = {
-  org_id: string | null;
-  role: 'SUPER_ADMIN' | 'ADMIN' | 'MEMBER' | string;
-};
+import { canAdministerOrg, exportScope } from '@/lib/access';
+import { getCaller, jsonErr, serverErr } from '@/lib/api-auth';
+import { csvFile, readAll, toCsv } from '@/lib/csv';
 
-type ShiftRow = {
-  id: string;
-  org_id: string | null;
-  user_id: string | null;
-  start_at: string | null;
-  end_at: string | null;
-  start_geo: unknown | null;
-  end_geo: unknown | null;
-};
+const COLUMNS = ['id', 'org_id', 'user_id', 'start_at', 'end_at', 'start_geo', 'end_geo'] as const;
+type Row = Record<(typeof COLUMNS)[number], unknown>;
 
-function csvQuote(value: unknown): string {
-  const s = String(value ?? '');
-  return `"${s.replace(/"/g, '""')}"`; // escape quotes
-}
+const Filters = z.object({
+  org_id: z.uuid().optional(),
+  from: z.iso.datetime().optional(),
+  to: z.iso.datetime().optional(),
+});
 
-export async function GET(): Promise<Response> {
-  // IMPORTANT: in your setup cookies() returns a Promise
-  const jar = await cookies();
+export async function GET(req: Request) {
+  const caller = await getCaller();
+  if (caller instanceof Response) return caller;
 
-  const sb = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        get: (name: string) => jar.get(name)?.value,
-      },
-    }
-  );
+  const filters = Filters.safeParse(Object.fromEntries(new URL(req.url).searchParams)).data;
+  if (!filters) return jsonErr('Those export filters are not valid.', 422);
+  const { org_id, from: since, to: until } = filters;
 
-  const {
-    data: { user },
-  } = await sb.auth.getUser();
-  if (!user) return new Response('Unauthorized', { status: 401 });
+  const scope = org_id
+    ? canAdministerOrg(caller.memberships, org_id)
+      ? [org_id]
+      : []
+    : exportScope(caller.memberships);
+  if (scope.length === 0)
+    return jsonErr('Only an admin of the organization can export its shifts.', 403);
 
-  const membershipRes: PostgrestSingleResponse<MembershipRow | null> = await sb
-    .from('memberships')
-    .select('org_id, role')
-    .eq('user_id', user.id)
-    .limit(1)
-    .maybeSingle();
-
-  if (membershipRes.error) {
-    return new Response(membershipRes.error.message, { status: 400 });
+  try {
+    const rows = await readAll<Row>((from, to) => {
+      let query = caller.supabase.from('shifts').select(COLUMNS.join(', '));
+      if (scope !== 'all') query = query.in('org_id', scope);
+      if (since) query = query.gte('start_at', since);
+      if (until) query = query.lte('start_at', until);
+      return query
+        .order('start_at') // oldest first, so rows added meanwhile do not shift the pages
+        .order('id')
+        .range(from, to)
+        .overrideTypes<Row[], { merge: false }>();
+    });
+    return csvFile('shifts', toCsv<Row>([...COLUMNS], rows));
+  } catch (e) {
+    return serverErr('EXPORT_SHIFTS', e);
   }
-  const membership = membershipRes.data;
-
-  const base = sb
-    .from('shifts')
-    .select('id, org_id, user_id, start_at, end_at, start_geo, end_geo');
-
-  const query =
-    membership?.role === 'SUPER_ADMIN'
-      ? base
-      : membership?.org_id
-        ? base.eq('org_id', membership.org_id)
-        : base.eq('org_id', '__no_org__'); // empty set fallback
-
-  const { data, error }: PostgrestResponse<ShiftRow> = await query;
-  if (error) return new Response(error.message, { status: 400 });
-
-  const header = 'id,org_id,user_id,start_at,end_at,start_geo,end_geo';
-  const rows = (data ?? []).map((s) =>
-    [
-      csvQuote(s.id),
-      csvQuote(s.org_id),
-      csvQuote(s.user_id),
-      csvQuote(s.start_at),
-      csvQuote(s.end_at),
-      csvQuote(JSON.stringify(s.start_geo)),
-      csvQuote(JSON.stringify(s.end_geo)),
-    ].join(',')
-  );
-
-  const csv = [header, ...rows].join('\n');
-
-  return new Response(csv, {
-    headers: {
-      'Content-Type': 'text/csv; charset=utf-8',
-      'Content-Disposition': 'attachment; filename="shifts.csv"',
-      'Cache-Control': 'no-store',
-    },
-  });
 }

@@ -1,40 +1,35 @@
-import { cookies } from 'next/headers';
-import { createServerClient } from '@supabase/ssr';
+import { exportScope } from '@/lib/access';
+import { getCaller, jsonErr, serverErr } from '@/lib/api-auth';
+import { csvFile, readAll, toCsv } from '@/lib/csv';
+
+const COLUMNS = [
+  'id',
+  'org_id',
+  'employee_id',
+  'service_id',
+  'status',
+  'description',
+  'created_at',
+] as const;
+type Row = Record<(typeof COLUMNS)[number], string | null>;
+
 export async function GET() {
-  const jar = await cookies();
-  const sb = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    { cookies: { get: (n: string) => jar.get(n)?.value } }
-  );
-  const {
-    data: { user },
-  } = await sb.auth.getUser();
-  if (!user) return new Response('Unauthorized', { status: 401 });
-  const { data: m } = await sb
-    .from('memberships')
-    .select('org_id, role')
-    .eq('user_id', user.id)
-    .limit(1)
-    .maybeSingle();
-  const q =
-    m?.role === 'SUPER_ADMIN'
-      ? sb.from('tickets').select('*')
-      : sb.from('tickets').select('*').eq('org_id', m?.org_id);
-  const { data, error } = await q;
-  if (error) return new Response(error.message, { status: 400 });
-  const rows = (data ?? []).map((t: any) =>
-    [t.id, t.org_id, t.employee_id, t.service_id, t.status, t.description, t.created_at]
-      .map((x) => `"${String(x ?? '').replace(/"/g, '""')}"`)
-      .join(',')
-  );
-  const csv = ['id,org_id,employee_id,service_id,status,description,created_at', ...rows].join(
-    '\n'
-  );
-  return new Response(csv, {
-    headers: {
-      'Content-Type': 'text/csv',
-      'Content-Disposition': 'attachment; filename="tickets.csv"',
-    },
-  });
+  const caller = await getCaller();
+  if (caller instanceof Response) return caller;
+  const scope = exportScope(caller.memberships);
+  if (scope.length === 0) return jsonErr('Only admins can export tickets.', 403);
+
+  try {
+    const rows = await readAll<Row>((from, to) => {
+      const query = caller.supabase.from('tickets').select(COLUMNS.join(', '));
+      return (scope === 'all' ? query : query.in('org_id', scope))
+        .order('created_at') // oldest first, so rows added meanwhile do not shift the pages
+        .order('id')
+        .range(from, to)
+        .overrideTypes<Row[], { merge: false }>();
+    });
+    return csvFile('tickets', toCsv<Row>([...COLUMNS], rows));
+  } catch (e) {
+    return serverErr('EXPORT_TICKETS', e);
+  }
 }

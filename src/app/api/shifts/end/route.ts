@@ -1,68 +1,21 @@
-import { NextResponse, type NextRequest } from 'next/server';
-import { cookies } from 'next/headers';
-import { createServerClient } from '@supabase/ssr';
+import { getCaller, jsonErr, jsonOk, readBody, serverErr } from '@/lib/api-auth';
+import { GeoSchema, toGeo } from '@/lib/shifts';
 
-type EndBody = { shift_id?: string; lat: number; lng: number };
+export async function POST(req: Request) {
+  const caller = await getCaller();
+  if (caller instanceof Response) return caller;
 
-export async function POST(req: NextRequest) {
-  const jar = await cookies();
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
-    {
-      cookies: {
-        get: (n: string) => jar.get(n)?.value,
-        set: (n, v, o) => {
-          try {
-            jar.set({ name: n, value: v, ...o });
-          } catch {}
-        },
-        remove: (n, o) => {
-          try {
-            jar.set({ name: n, value: '', ...o });
-          } catch {}
-        },
-      },
-    }
-  );
+  const body = await readBody(req, GeoSchema);
+  if (!body) return jsonErr('Your location could not be read. Try again.', 422);
 
-  const { data: ures } = await supabase.auth.getUser();
-  const user = ures?.user;
-  if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-
-  const body = (await req.json().catch(() => ({}))) as Partial<EndBody>;
-  if (typeof body.lat !== 'number' || typeof body.lng !== 'number') {
-    return NextResponse.json({ error: 'Invalid geolocation' }, { status: 422 });
-  }
-
-  // End the newest open shift for this user (or the provided one)
-  const base = supabase.from('shifts');
-  const openQuery = body.shift_id
-    ? base.select('id').eq('id', body.shift_id).eq('user_id', user.id).is('end_at', null).single()
-    : base
-        .select('id')
-        .eq('user_id', user.id)
-        .is('end_at', null)
-        .order('start_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-  const { data: openShift, error: openErr } = await openQuery;
-  if (openErr) return NextResponse.json({ error: openErr.message }, { status: 400 });
-  if (!openShift) return NextResponse.json({ error: 'No active shift' }, { status: 400 });
-
-  const { data: upd, error: updErr } = await supabase
+  // Every open shift, so a duplicate left from before 0002 cannot stay open.
+  const { data, error } = await caller.supabase
     .from('shifts')
-    .update({
-      end_at: new Date().toISOString(),
-      end_geo: { lat: body.lat, lng: body.lng },
-    })
-    .eq('id', openShift.id)
-    .eq('user_id', user.id)
-    .select('id')
-    .single();
-
-  if (updErr) return NextResponse.json({ error: updErr.message }, { status: 400 });
-
-  return NextResponse.json({ data: upd });
+    .update({ end_at: new Date().toISOString(), end_geo: toGeo(body) })
+    .eq('user_id', caller.user.id)
+    .is('end_at', null)
+    .select('id, end_at');
+  if (error) return serverErr('SHIFT_END', error);
+  if (data.length === 0) return jsonErr('You are not clocked in.', 409);
+  return jsonOk(data[0]);
 }

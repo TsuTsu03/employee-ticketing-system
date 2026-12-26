@@ -22,17 +22,17 @@ export const PRIORITY_LABEL: Record<TicketPriority, string> = {
 
 /** Tailwind classes for status pills (work in light + dark). */
 export const STATUS_CLASSES: Record<TicketStatus, string> = {
-  OPEN: 'bg-blue-500/12 text-blue-600 dark:text-blue-300 border-blue-500/20',
-  IN_PROGRESS: 'bg-amber-500/12 text-amber-600 dark:text-amber-300 border-amber-500/20',
-  RESOLVED: 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border-emerald-500/20',
+  OPEN: 'bg-blue-500/12 text-blue-700 dark:text-blue-300 border-blue-500/20',
+  IN_PROGRESS: 'bg-amber-500/12 text-amber-800 dark:text-amber-300 border-amber-500/20',
+  RESOLVED: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/20',
   CLOSED: 'bg-muted text-muted-foreground border-border',
 };
 
 export const PRIORITY_CLASSES: Record<TicketPriority, string> = {
   LOW: 'bg-muted text-muted-foreground border-border',
-  MEDIUM: 'bg-sky-500/12 text-sky-600 dark:text-sky-300 border-sky-500/20',
-  HIGH: 'bg-orange-500/12 text-orange-600 dark:text-orange-300 border-orange-500/20',
-  URGENT: 'bg-red-500/14 text-red-600 dark:text-red-300 border-red-500/25',
+  MEDIUM: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/20',
+  HIGH: 'bg-orange-500/12 text-orange-700 dark:text-orange-300 border-orange-500/20',
+  URGENT: 'bg-red-500/14 text-red-700 dark:text-red-300 border-red-500/25',
 };
 
 export const PRIORITY_RANK: Record<TicketPriority, number> = {
